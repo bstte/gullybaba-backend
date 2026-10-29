@@ -105,7 +105,9 @@ const wcPostJson = (url, bodyObj) => {
   });
 };
 
-const ALLOWED_WEIGHT_CATEGORIES = ["ignou-help-books", "ignou-cbcs-help-books", "ignou-combos"];
+// const ALLOWED_WEIGHT_CATEGORIES = ["ignou-help-books", "ignou-cbcs-help-books", "ignou-combos"];
+const ALLOWED_WEIGHT_CATEGORIES = ["ignou-help-books", "ignou-cbcs-help-books", "ignou-combos", "gifts"];
+
 const ALLOWED_ASSIGNMENT_CATEGORIES = ["ignou-solved-assignments", "ignou-cbcs-solved-assignments"];
 
 // Best-effort code -> full-name maps standing in for WC()->countries / WC()->countries->get_states().
@@ -4313,7 +4315,7 @@ exports.fetchTekipostStatus = async (req, res) => {
           });
           rows = await fetchOrderRows("id = $1", [req.params.id]);
         }
-      } catch (err) {}
+      } catch (err) { }
     }
     const order = rows.length > 0 ? (await buildOrdersPayload(rows))[0] : { id: req.params.id, meta_data: [] };
 
@@ -4417,7 +4419,7 @@ exports.fetchShiprocketStatus = async (req, res) => {
           });
           rows = await fetchOrderRows("id = $1", [req.params.id]);
         }
-      } catch (err) {}
+      } catch (err) { }
     }
     const order = rows.length > 0 ? (await buildOrdersPayload(rows))[0] : { id: req.params.id, meta_data: [] };
 
