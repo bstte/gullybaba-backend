@@ -333,13 +333,38 @@ async function buildTekipostPreview(order) {
         product_value: li.total,
       });
     } else if (product.type === "woosb") {
-      warnings.push(`Bundle product #${li.product_id} (${li.name}) — woosb bundle expansion is unverified (no woosb order available to confirm the "woosb_ids" meta shape); item skipped from weight/pages, but still listed.`);
-      getItems.push({ sku_number: sku, product_name: name, product_quantity: li.quantity, product_value: li.total });
-      totalQty += li.quantity;
+      const languageRaw = orderItemMetaValue(li, "Medium");
+      if (!languageRaw) warnings.push(`Line item "${name}" has no "Medium" order-item meta.`);
+      const itemLanguage = languageRaw ? languageRaw.split("-")[0].toLowerCase() : null;
+
+      const bundleItems = extractBundleItems(product, li);
+      if (bundleItems.length === 0) {
+        warnings.push(`Bundle #${li.product_id} (${li.name}) has no bundle items meta.`);
+      } else {
+        const bundleMap = await fetchProductsBulk(bundleItems.map((b) => b.id));
+        for (const b of bundleItems) {
+          const bp = bundleMap[b.id];
+          if (!bp) continue;
+          // variation child ho to pages parent product ke ACF se aate hain
+          const pageSource = bp.parent_id ? (await fetchProductsBulk([bp.parent_id]))[bp.parent_id] : bp;
+          const pageCount = itemLanguage ? parseInt(productMetaValue(pageSource, `pages_${itemLanguage}`), 10) || 0 : 0;
+          const weight = parseFloat(bp.weight || 0) + 0.015;
+          totalPages += pageCount * li.quantity;     // WordPress jaisa: item_quantity se, b.qty se nahi
+          totalWeight += weight * li.quantity;
+          totalQty += li.quantity;
+        }
+      }
+
+      getItems.push({
+        sku_number: sku,
+        product_name: languageRaw ? `${name} - ${languageRaw}` : name,
+        product_quantity: li.quantity,
+        product_value: li.total,
+      });
+      continue;
     } else {
       warnings.push(`Product #${li.product_id} (${li.name}) has unhandled type "${product.type}".`);
       getItems.push({ sku_number: sku, product_name: name, product_quantity: li.quantity, product_value: li.total });
-      totalQty += li.quantity;
     }
   }
 
