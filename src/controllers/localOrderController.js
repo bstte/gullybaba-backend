@@ -214,6 +214,19 @@ const extractBundleItems = (product, lineItem) => {
   return [];
 };
 
+// Bundle children (simple ya variation) ke liye: pehle bulk, jo na mile unko /products/{id} se
+const fetchBundleChildren = async (ids) => {
+  const clean = [...new Set(ids.filter(Boolean))];
+  if (clean.length === 0) return {};
+  const map = await fetchProductsBulk(clean);
+  const missing = clean.filter((id) => !map[id]);
+  for (const id of missing) {
+    const p = await wcGetJson(getApiUrl("products", {}, id));
+    if (p && p.id) map[p.id] = p;
+  }
+  return map;
+};
+
 // Ports the WordPress "$total_weight" calculation (Weight (kg) field on the order page).
 // Returns { total_weight, warnings } — warnings lists line items we couldn't fully resolve.
 async function computeOrderWeight(order) {
@@ -250,14 +263,16 @@ async function computeOrderWeight(order) {
         warnings.push(`Bundle product #${li.product_id} (${li.name}) has no bundle items metadata — bundle weight NOT included.`);
         continue;
       }
-      const bundleIds = bundleItems.map((b) => b.id);
-      const bundleMap = await fetchProductsBulk(bundleIds);
-      bundleItems.forEach((b) => {
+      const bundleMap = await fetchBundleChildren(bundleItems.map((b) => b.id));
+      for (const b of bundleItems) {
         const bp = bundleMap[b.id];
-        if (!bp) return;
+        if (!bp) {
+          warnings.push(`Bundle child #${b.id} of "${li.name}" could not be fetched — weight NOT included.`);
+          continue;
+        }
         const weight = parseFloat(bp.weight || 0) + 0.015;
-        totalWeight += weight * (b.qty || 1) * li.quantity;
-      });
+        totalWeight += weight * li.quantity; // WordPress jaisa: b.qty nahi
+      }
     } else {
       warnings.push(`Product #${li.product_id} (${li.name}) has unhandled type "${product.type}" — excluded from weight.`);
     }
@@ -341,10 +356,13 @@ async function buildTekipostPreview(order) {
       if (bundleItems.length === 0) {
         warnings.push(`Bundle #${li.product_id} (${li.name}) has no bundle items meta.`);
       } else {
-        const bundleMap = await fetchProductsBulk(bundleItems.map((b) => b.id));
+        const bundleMap = await fetchBundleChildren(bundleItems.map((b) => b.id));
         for (const b of bundleItems) {
           const bp = bundleMap[b.id];
-          if (!bp) continue;
+          if (!bp) {
+            warnings.push(`Bundle child #${b.id} of "${li.name}" could not be fetched — skipped.`);
+            continue;
+          }
           // variation child ho to pages parent product ke ACF se aate hain
           const pageSource = bp.parent_id ? (await fetchProductsBulk([bp.parent_id]))[bp.parent_id] : bp;
           const pageCount = itemLanguage ? parseInt(productMetaValue(pageSource, `pages_${itemLanguage}`), 10) || 0 : 0;
@@ -491,7 +509,7 @@ async function buildShiprocketPreview(order) {
             break sku_reset;
           }
           const bundleIds = bundleItems.map((b) => b.id);
-          const bundleMap = await fetchProductsBulk(bundleIds);
+          const bundleMap = await fetchBundleChildren(bundleIds);
           totalPages = 0;
           totalWeight = 0;
           height = 0;
@@ -500,7 +518,7 @@ async function buildShiprocketPreview(order) {
           const itemLanguage = languageRaw ? languageRaw.split("-")[0].toLowerCase() : null;
           bundleItems.forEach((b) => {
             const bp = bundleMap[b.id];
-            if (!bp) return;
+            if (!bp) { warnings.push(`Bundle child #${b.id} could not be fetched — skipped.`); return; }
             const pageCount = itemLanguage ? parseInt(productMetaValue(bp, `pages_${itemLanguage}`), 10) || 0 : 0;
             totalPages += pageCount * (b.qty || 1) * li.quantity;
             const weight = parseFloat(bp.weight || 0) + 0.015;
@@ -641,14 +659,14 @@ async function buildDtdcPayload(order, customWeight = null) {
       const bundleItems = extractBundleItems(product, li);
       if (bundleItems.length > 0) {
         const bundleIds = bundleItems.map((b) => b.id);
-        const bundleMap = await fetchProductsBulk(bundleIds);
+        const bundleMap = await fetchBundleChildren(bundleIds);
         const childCount = bundleItems.reduce((acc, b) => acc + (b.qty || 1), 0);
         const totalLinePcs = quantity * childCount;
         const perPieceVal = totalLinePcs > 0 ? (itemTotal / totalLinePcs).toFixed(2) : itemTotal.toFixed(2);
 
         bundleItems.forEach((item) => {
           const bp = bundleMap[item.id];
-          if (!bp) return;
+          if (!bp) { warnings.push(`Bundle child #${item.id} could not be fetched — skipped.`); return; }
           const childWeight = parseFloat(bp.weight || 0) + weightAddon;
           const childLength = parseFloat(bp.length) || 10;
           const childWidth = parseFloat(bp.width) || 10;
