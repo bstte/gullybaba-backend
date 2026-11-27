@@ -5304,3 +5304,173 @@ exports.refundOrder = async (req, res) => {
     return res.status(500).json({ success: false, message: error.message || "Failed to process refund" });
   }
 };
+
+// GET /api/orders/wp
+// Server-to-server endpoint for WordPress to fetch archived/historical orders from local PostgreSQL.
+// Gated by checkWebhookSecret (x-webhook-secret header or ?secret= query param).
+exports.getWpOrders = async (req, res) => {
+  try {
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const perPage = Math.min(Math.max(parseInt(req.query.per_page || req.query.limit, 10) || 20, 1), 100);
+    const customerId = req.query.customer_id ? parseInt(req.query.customer_id, 10) : null;
+    const email = (req.query.email || req.query.billing_email || "").trim();
+    const statusParam = (req.query.status || "").trim();
+    const olderThanMonths = req.query.older_than_months ? parseInt(req.query.older_than_months, 10) : null;
+    const afterDate = (req.query.after_date || req.query.start_date || "").trim();
+    const beforeDate = (req.query.before_date || req.query.end_date || "").trim();
+    const search = (req.query.search || "").trim();
+    const sortDir = String(req.query.order || req.query.sort || "desc").toLowerCase() === "asc" ? "ASC" : "DESC";
+
+    const conditions = ["o.type = 'shop_order'"];
+    const params = [];
+
+    if (customerId !== null && Number.isFinite(customerId) && customerId > 0) {
+      params.push(customerId);
+      conditions.push(`o.customer_id = $${params.length}`);
+    }
+
+    if (email) {
+      params.push(email);
+      conditions.push(`lower(o.billing_email) = lower($${params.length})`);
+    }
+
+    if (statusParam && statusParam !== "all") {
+      const statuses = statusParam
+        .split(",")
+        .map((s) => s.trim().replace(/^wc-/i, ""))
+        .filter(Boolean);
+
+      if (statuses.length > 0) {
+        const expanded = [];
+        statuses.forEach((s) => {
+          expanded.push(s, `wc-${s}`);
+        });
+        params.push(expanded);
+        conditions.push(`o.status = ANY($${params.length})`);
+      }
+    } else if (statusParam !== "all") {
+      conditions.push(`o.status NOT IN ('trash', 'wc-trash', 'auto-draft')`);
+    }
+
+    if (olderThanMonths !== null && Number.isFinite(olderThanMonths) && olderThanMonths > 0) {
+      params.push(olderThanMonths);
+      conditions.push(`o.date_created_gmt < (NOW() AT TIME ZONE 'UTC') - make_interval(months => $${params.length})`);
+    }
+
+    if (afterDate) {
+      const normalizedAfter = /^\d{4}-\d{2}-\d{2}$/.test(afterDate) ? `${afterDate} 00:00:00` : afterDate;
+      params.push(normalizedAfter);
+      conditions.push(`o.date_created_gmt >= $${params.length}`);
+    }
+
+    if (beforeDate) {
+      const normalizedBefore = /^\d{4}-\d{2}-\d{2}$/.test(beforeDate) ? `${beforeDate} 23:59:59` : beforeDate;
+      params.push(normalizedBefore);
+      conditions.push(`o.date_created_gmt <= $${params.length}`);
+    }
+
+    if (search) {
+      params.push(`%${search}%`);
+      const likeIdx = params.length;
+      if (/^\d+$/.test(search)) {
+        params.push(parseInt(search, 10));
+        const idIdx = params.length;
+        conditions.push(
+          `(o.id = $${idIdx} OR o.billing_email ILIKE $${likeIdx} OR EXISTS (
+            SELECT 1 FROM gb_wc_order_addresses a
+            WHERE a.order_id = o.id AND (a.first_name ILIKE $${likeIdx} OR a.last_name ILIKE $${likeIdx} OR a.phone ILIKE $${likeIdx})
+          ))`
+        );
+      } else {
+        conditions.push(
+          `(o.billing_email ILIKE $${likeIdx} OR EXISTS (
+            SELECT 1 FROM gb_wc_order_addresses a
+            WHERE a.order_id = o.id AND (a.first_name ILIKE $${likeIdx} OR a.last_name ILIKE $${likeIdx} OR a.phone ILIKE $${likeIdx})
+          ))`
+        );
+      }
+    }
+
+    const whereClause = conditions.join(" AND ");
+
+    const countRes = await pool.query(`SELECT COUNT(*) FROM gb_wc_orders o WHERE ${whereClause}`, params);
+    const total = parseInt(countRes.rows[0].count, 10);
+
+    params.push(perPage, (page - 1) * perPage);
+    const { rows } = await pool.query(
+      `SELECT o.* FROM gb_wc_orders o
+       WHERE ${whereClause}
+       ORDER BY o.date_created_gmt ${sortDir}, o.id ${sortDir}
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+
+    const orders = await buildOrdersPayload(rows);
+
+    return res.json({
+      success: true,
+      orders,
+      pagination: {
+        page,
+        per_page: perPage,
+        total,
+        totalPages: Math.ceil(total / perPage),
+      },
+    });
+  } catch (error) {
+    console.error("Error in getWpOrders:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch orders from local database" });
+  }
+};
+
+// GET /api/orders/wp/:id
+// Server-to-server endpoint for WordPress to fetch a single archived/historical order by ID.
+exports.getWpOrderById = async (req, res) => {
+  try {
+    const orderId = parseInt(req.params.id, 10);
+    if (!Number.isFinite(orderId) || orderId <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid order ID" });
+    }
+
+    const rows = await fetchOrderRows("id = $1 AND type = 'shop_order'", [orderId]);
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, message: "Order not found" });
+    }
+
+    if (req.query.customer_id !== undefined && req.query.customer_id !== "") {
+      const expectedCustomerId = parseInt(req.query.customer_id, 10);
+      if (!Number.isFinite(expectedCustomerId) || Number(rows[0].customer_id) !== expectedCustomerId) {
+        return res.status(403).json({ success: false, message: "Order does not belong to this customer" });
+      }
+    }
+
+    const [order] = await buildOrdersPayload(rows);
+
+    if (req.query.include_notes === "1" || req.query.include_notes === "true") {
+      const { rows: noteRows } = await pool.query(
+        `SELECT c.comment_id, c.comment_author, c.comment_content, c.comment_date, c.user_id,
+                COALESCE(m.meta_value, '0') = '1' AS is_customer_note
+         FROM gb_comments c
+         LEFT JOIN gb_commentmeta m ON m.comment_id = c.comment_id AND m.meta_key = 'is_customer_note'
+         WHERE c.comment_post_id = $1 AND c.comment_type = 'order_note'
+         ORDER BY c.comment_date DESC, c.comment_id DESC`,
+        [orderId]
+      );
+      order.notes = noteRows.map((r) => ({
+        id: Number(r.comment_id),
+        content: r.comment_content,
+        date: r.comment_date,
+        author: (r.comment_author || "").trim(),
+        is_customer_note: !!r.is_customer_note,
+      }));
+    }
+
+    return res.json({
+      success: true,
+      order,
+    });
+  } catch (error) {
+    console.error("Error in getWpOrderById:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch order from local database" });
+  }
+};

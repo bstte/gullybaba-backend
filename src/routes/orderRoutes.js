@@ -87,4 +87,10 @@ router.post("/:id/notes/sync", checkWebhookSecret, localOrderController.syncOrde
 // tables (coupon/product/tax lookup + stats) have finished computing in the background.
 router.post("/:id/analytics/sync", checkWebhookSecret, localOrderController.syncOrderAnalytics);
 
+// Called FROM WordPress to fetch archived/historical orders (e.g. orders older than 6 months
+// deleted from WordPress) — server-to-server, gated by shared secret.
+router.get("/wp", checkWebhookSecret, localOrderController.getWpOrders);
+router.get("/wp/:id", checkWebhookSecret, localOrderController.getWpOrderById);
+router.get("/wp/:id/notes", checkWebhookSecret, localOrderController.getOrderNotes);
+
 module.exports = router;
